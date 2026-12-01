@@ -54,7 +54,8 @@ npm run dev
 | 水质采样 | `water_sample` | 采样记录 | 采样点、pH值、溶解氧 |
 | 岸线变化 | `bankline` | 岸线记录 | 观测点位、变化类型、变化幅度 |
 | 物种观察 | `species` | 物种记录 | 物种名称、个体数量、观察生境 |
-| 气象观测 | `weather` | 气象记录 | 观测时间、气温、风速 |
+| 气象观测 | `weather` | 气象记录 | 河段、观测窗口、观测时间、气温、风速 |
+| 补测交班 | `weather_makeup` | 补测交班单 | 河段、观测窗口、缺报原因、迟到读数、派发任务单号 |
 | 现场影像 | `photo` | 影像记录 | 拍摄位置、拍摄时间、图片描述 |
 | 污染事件 | `pollution` | 事件记录 | 事件描述、发现位置、污染类型 |
 | 监测设备 | `device` | 设备 | 设备编号、设备类型、安装位置 |
@@ -75,3 +76,25 @@ npm run dev
 - 各模块的校验和状态流转位于对应的服务文件中。
 - 列表接口统一返回 `{ items, total, page, size }`，动作接口统一返回 `{ ok, message }`。
 - 状态流转只允许在 `app/services` 里改，路由层不做业务判断。
+
+## 河段天气缺报与补测交班
+
+手机“气象观测”页顶部有一块缺报待办面板（`frontend/src/views/WeatherGapPanel.vue`），
+接口在 `app/services/weather_makeup.py`：
+
+| 接口 | 用途 |
+| --- | --- |
+| `GET /api/weather-makeup/read-check?window=&sections=&read_ok=&source=` | 读取本窗口读数并核对缺报；`read_ok=false` 表示离线读取失败 |
+| `GET /api/weather-makeup/pending` | 手机待办：待确认、待领办、已领办的补测交班 |
+| `GET /api/weather-makeup/{id}/history` | 回看当时为什么缺报、迟到读数由谁送达、派发了哪张任务单 |
+| `POST /api/weather-makeup/{id}/dispatch?assignee=&operator=` | 用补测交班单办理现场补测，生成任务派发单并领办 |
+
+约定：
+
+- “无本时段读数”和“离线读取失败”必须分开：读取失败时 `read_ok=false`、
+  `confirmed_missing=false`，登记接口也会拒绝，不能据此断言某河段确切缺报。
+- 同一河段同一观测窗口最多一份待领交班（待确认/待领办/已领办），重复登记会被拒绝。
+- 迟到读数只按“河段 + 观测窗口”落账：待确认或待领办的交班自动结束；
+  已领办的交班不自动结束，标记 `待出巡确认`，由工作人员在手机上确认是否还要走一趟。
+  河段 B 的交班不随河段 A 的迟到读数结束。
+- 气象读数记录 `实际报送人`，迟到读数可追到实际送来的人。

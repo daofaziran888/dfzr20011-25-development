@@ -10,7 +10,14 @@
         <button v-if="!onlineStatus && hasOfflineQueue" class="btn" data-testid="sync-now" type="button" @click="triggerSync">
           同步离线数据({{ offlineQueueCount }})
         </button>
-        <button class="btn primary" data-testid="open-create" type="button" @click="openCreate">
+        <!-- 补测交班单必须带读数核对结果，统一从上方缺报待办登记，这里不再提供通用登记入口。 -->
+        <button
+          v-if="meta.key !== 'weather_makeup'"
+          class="btn primary"
+          data-testid="open-create"
+          type="button"
+          @click="openCreate"
+        >
           登记{{ meta.entity }}
         </button>
         <button class="btn" data-testid="export" type="button" @click="exportRows">
@@ -18,6 +25,13 @@
         </button>
       </div>
     </header>
+
+    <WeatherGapPanel
+      v-if="meta.key === 'weather' || meta.key === 'weather_makeup' || meta.key === 'dispatch'"
+      :mode="meta.key === 'dispatch' ? 'dispatch' : 'weather'"
+      @changed="reload"
+      @gaps="onGaps"
+    />
 
     <div class="stat-row">
       <article v-for="item in stats" :key="item.label" class="stat-card">
@@ -55,7 +69,7 @@
           <td>{{ row.status }}</td>
           <td class="row-actions">
             <button
-              v-for="action in meta.actions"
+              v-for="action in actionsFor(row)"
               :key="action"
               class="link"
               type="button"
@@ -67,8 +81,8 @@
           </td>
         </tr>
         <tr v-if="!rows.length">
-          <td :colspan="meta.fields.length + 2" class="empty-state">
-            暂无{{ meta.name }}数据，可先登记{{ meta.entity }}
+          <td :colspan="meta.fields.length + 2" class="empty-state" data-testid="empty-hint">
+            {{ emptyHint }}
           </td>
         </tr>
       </tbody>
@@ -109,6 +123,7 @@ import {
 } from '@/api/backend-service'
 import type { EntryRow } from '@/data/types'
 import { enqueueOffline, isOnline, getOfflineQueue, syncOfflineQueue } from '@/utils/offline-queue'
+import WeatherGapPanel from '@/views/WeatherGapPanel.vue'
 
 const props = defineProps<{ moduleKey: string }>()
 const meta = moduleMeta(props.moduleKey)
@@ -122,6 +137,28 @@ const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
 const onlineStatus = ref(isOnline())
 const offlineQueueCount = ref(0)
+const gapSections = ref<string[]>([])
+const gapReadOk = ref(true)
+const gapPendingCount = ref(0)
+
+function onGaps(payload: { readOk: boolean; sections: string[]; pendingCount: number }) {
+  gapReadOk.value = payload.readOk
+  gapSections.value = payload.sections
+  gapPendingCount.value = payload.pendingCount
+}
+
+const emptyHint = computed(() => {
+  if (meta.key === 'weather' && !gapReadOk.value) {
+    return '本时段读数读取失败，无法判断哪一段缺报；请先恢复网络重新读取，不能按“无读数”登记。'
+  }
+  if (gapPendingCount.value > 0) {
+    return `暂无${meta.name}数据，另有 ${gapPendingCount.value} 份补测交班等待出巡，可在上方缺报待办中查看。`
+  }
+  if (gapSections.value.length) {
+    return `暂无${meta.name}数据，本时段缺报河段：${gapSections.value.join('、')}，可在上方缺报待办登记补测。`
+  }
+  return `暂无${meta.name}数据，可先登记${meta.entity}`
+})
 const hasOfflineQueue = computed(() => offlineQueueCount.value > 0)
 const stats = computed(() => [
   { label: meta.metrics[0], value: total.value },
@@ -137,6 +174,11 @@ const statusSummary = computed(() =>
     count: rows.value.filter((row) => String(row.status) === status).length,
   })),
 )
+
+function actionsFor(row: EntryRow): string[] {
+  const byStatus = meta.statusActions?.[String(row.status)]
+  return byStatus ?? meta.actions
+}
 
 function resetFilters() {
   filters.value = {}

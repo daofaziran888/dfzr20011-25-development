@@ -316,5 +316,152 @@ class TestOfflineSync(unittest.TestCase):
         self.assertGreater(len(route_species), 0)
 
 
+from app.services.weather import WeatherService
+from app.services.weather_makeup import WeatherMakeupService
+
+
+class TestWeatherMakeupHandover(unittest.TestCase):
+    """测试：河段 A/B 天气缺报 → 补测交班 → 迟到读数 → 派发现场补测。
+
+    覆盖领办前后放进迟到读数的两种情况，确认 A 段迟到不会结束 B 段的交班。
+    """
+
+    WINDOW = "2026-12-01 上午"
+
+    @classmethod
+    def setUpClass(cls):
+        cls._db_path = tempfile.mktemp(suffix="_makeup.sqlite3")
+        Path(cls._db_path).unlink(missing_ok=True)
+        os.environ["WORKBENCH_DB"] = cls._db_path
+        import app.store as sm
+        sm.store.path = Path(cls._db_path)
+        sm.store.__init__()
+        cls.makeup = WeatherMakeupService()
+        cls.weather = WeatherService()
+
+    @classmethod
+    def tearDownClass(cls):
+        Path(cls._db_path).unlink(missing_ok=True)
+
+    def _new_handover(self, section):
+        entry, missing = self.makeup.create_entry({
+            "河段": section,
+            "观测窗口": self.WINDOW,
+            "读数核对": "已读取且无记录",
+            "申请人": "王河长",
+            "负责人": "张巡护" if section.endswith("A") else "李监测",
+        })
+        self.assertEqual(missing, [])
+        self.assertEqual(entry["status"], "待确认")
+        return entry
+
+    def _late_reading(self, section, reporter, code):
+        entry, missing = self.weather.create_entry({
+            "河段": section, "观测窗口": self.WINDOW, "观测时间": "2026-12-01",
+            "气温": "9°C", "风速": "2级", "降雨量": "0mm",
+            "实际报送人": reporter, "登记编号": code,
+        })
+        self.assertEqual(missing, [])
+        return entry
+
+    def test_17_read_failure_is_not_a_confirmed_gap(self):
+        """离线读取失败不能当成缺报，也不能据此登记交班。"""
+        failed = self.makeup.window_gaps(self.WINDOW, ["河段A", "河段B"], read_ok=False)
+        self.assertEqual(failed["read_status_code"], "read_failed")
+        self.assertFalse(failed["read_ok"])
+        self.assertEqual(failed["confirmed_gap_count"], 0)
+        self.assertEqual(len(failed["sections"]), 2)
+        self.assertTrue(all(item["gap_status"] == "未知" for item in failed["sections"]))
+        self.assertTrue(all(not item["confirmed_missing"] for item in failed["sections"]))
+        self.assertTrue(all(not item["can_request_makeup"] for item in failed["sections"]))
+        self.assertTrue(all(not gap["confirmed_missing"] for gap in failed["gaps"]))
+
+        entry, missing = self.makeup.create_entry({
+            "河段": "河段A", "观测窗口": self.WINDOW, "读数核对": "离线读取失败",
+        })
+        self.assertIsNone(entry)
+        self.assertTrue(any("读取失败" in reason for reason in missing))
+
+        entry, missing = self.makeup.create_entry({
+            "河段": "河段A", "观测窗口": self.WINDOW,
+        })
+        self.assertIsNone(entry, "没有读数核对结果时不能断言缺报")
+
+    def test_18_late_reading_before_and_after_claim(self):
+        """领办前迟到：A 自动结束；领办后迟到：B 保留待现场确认。"""
+        section_a, section_b = "河段A", "河段B"
+        entry_a = self._new_handover(section_a)
+        entry_b = self._new_handover(section_b)
+
+        # 同一段同一窗口只能有一份待领交班
+        duplicate, missing = self.makeup.create_entry({
+            "河段": section_a, "观测窗口": self.WINDOW, "读数核对": "已读取且无记录",
+        })
+        self.assertIsNone(duplicate)
+        self.assertIn("已有待领的补测交班", missing[0])
+
+        # 申请确认还没返回，A 的迟到读数先到了
+        reading_a = self._late_reading(section_a, "赵巡护", "WEAT-9001")
+        closed_a = store.find(self.makeup.MODULE, entry_a["id"])
+        self.assertEqual(closed_a["status"], "已消除")
+        self.assertFalse(closed_a["pending"])
+        self.assertEqual(closed_a["迟到报送人"], "赵巡护")
+
+        # B 不随 A 的迟到读数自动结束
+        still_b = store.find(self.makeup.MODULE, entry_b["id"])
+        self.assertEqual(still_b["status"], "待确认")
+
+        # B 确认并派发，交班转为已领办
+        self.makeup.run_action(entry_b["id"], "确认交班")
+        entry_b, task, message = self.makeup.dispatch_entry(
+            entry_b["id"], assignee="王巡护", operator="李河长")
+        self.assertIsNotNone(task)
+        self.assertEqual(entry_b["status"], "已领办")
+        self.assertEqual(task["任务内容"].count("现场补测"), 1)
+        self.assertIn(section_b, task["任务内容"])
+
+        # 派出之后 B 的迟到读数到了：不能自动结束，只提示现场确认
+        self._late_reading(section_b, "孙巡护", "WEAT-9002")
+        claimed_b = store.find(self.makeup.MODULE, entry_b["id"])
+        self.assertEqual(claimed_b["status"], "已领办")
+        self.assertTrue(claimed_b["待出巡确认"])
+        self.assertIn("待现场确认", claimed_b["出巡结论"])
+        # 派发的任务单也要能看到迟到读数，工作人员回到手机才知道是否还得走一趟
+        task_row = store.find("dispatch", task["id"])
+        self.assertIn("迟到读数已由孙巡护送达", task_row["备注说明"])
+        self.assertEqual(task_row["完成状态"], "待现场确认")
+
+        # 回看：当时为什么缺报、谁送来的、派了哪张单
+        history_a = self.makeup.get_history(entry_a["id"])
+        self.assertIn(section_a, history_a["reason"])
+        self.assertEqual(history_a["late_reporter"], "赵巡护")
+        self.assertFalse(history_a["still_needs_visit"])
+        history_b = self.makeup.get_history(entry_b["id"])
+        self.assertTrue(history_b["still_needs_visit"])
+        self.assertEqual(history_b["late_reporter"], "孙巡护")
+        self.assertEqual(
+            [reading["实际报送人"] for reading in history_b["late_readings"]], ["孙巡护"])
+        self.assertEqual([task["登记编号"] for task in history_b["dispatches"]], ["DISP-0005"])
+
+        # 工作人员回到手机后确认无需出巡，原补测交班才结束
+        finished, message = self.makeup.run_action(entry_b["id"], "确认无需出巡")
+        self.assertEqual(finished["status"], "已消除")
+        self.assertIn("无需再走一趟", finished["处理结论"])
+
+        pending = self.makeup.pending_summary()
+        self.assertEqual(pending["count"], 0)
+
+    def test_19_reading_already_present_is_not_a_gap(self):
+        """本窗口有读数时，不允许登记缺报。"""
+        self._late_reading("河段C", "周巡护", "WEAT-9003")
+        gaps = self.makeup.window_gaps(self.WINDOW, ["河段C"])
+        self.assertFalse(gaps["gaps"], "已有读数的河段不应算作缺报")
+        entry, missing = self.makeup.create_entry({
+            "河段": "河段C", "观测窗口": self.WINDOW, "读数核对": "已读取且无记录",
+        })
+        self.assertIsNone(entry)
+        self.assertIn("已有气象读数", missing[0])
+
+
 if __name__ == "__main__":
     unittest.main()

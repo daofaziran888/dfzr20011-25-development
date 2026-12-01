@@ -15,6 +15,7 @@ class BaseModuleService:
     ACTION_RULES: dict[str, str] = {}
     NEGATIVE_ACTIONS: list[str] = []
     ACTION_HOLD = None
+    FIELD_ALIASES: dict[str, str] = {}
 
     def list_entries(
         self,
@@ -49,6 +50,7 @@ class BaseModuleService:
             return self._create_entry(values)
 
     def _create_entry(self, values: dict[str, Any]) -> tuple[dict[str, Any] | None, list[str]]:
+        values = {self.FIELD_ALIASES.get(key, key): value for key, value in values.items()}
         missing = [
             field for field in self.REQUIRED_FIELDS
             if not str(values.get(field) or "").strip()

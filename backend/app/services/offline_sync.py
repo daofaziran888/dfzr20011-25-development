@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from app.services.base import BaseModuleService
+from app.services.weather import WeatherService
 from app.store import store
 
 
@@ -41,6 +42,7 @@ class OfflineSyncService(BaseModuleService):
 
         # 逐模块写入（每个模块一个独立事务）
         cross_links = []  # [(module_name, entry_id, route_id)]
+        weather_writes = []  # [(entry_id, values)]
         for module_name, items in by_module.items():
             try:
                 with store.edit(module_name):
@@ -55,12 +57,31 @@ class OfflineSyncService(BaseModuleService):
                                 entry[field] = f"离线同步-{new_id}"
                         rows.append(entry)
                         results["synced"] += 1
+                        if module_name == "weather":
+                            weather_writes.append((new_id, dict(values)))
                         route_id = item.get("_route_id")
                         if route_id:
                             cross_links.append((module_name, new_id, route_id))
             except Exception as e:
                 results["failed"] += len(items)
                 results["errors"].append(f"写入 {module_name} 失败：{str(e)}")
+
+        # 离线补传的迟到气象读数同样要落到补测交班：未领办的结束，已领办的提示现场确认。
+        weather_service = WeatherService()
+        for entry_id, values in weather_writes:
+            try:
+                weather_service._fill_observation_context(values)
+                with store.edit("weather"):
+                    current = store.find("weather", entry_id)
+                    if current is not None:
+                        for field in ("河段", "观测窗口", "实际报送人"):
+                            if values.get(field):
+                                current[field] = values[field]
+                        reading = dict(current)
+                if reading is not None:
+                    weather_service._settle_makeups(reading, values)
+            except Exception as e:
+                results["errors"].append(f"补测交班核对失败 weather:{entry_id}: {str(e)}")
 
         # 跨模块关联（在事务外进行）
         for module_name, entry_id, route_id in cross_links:

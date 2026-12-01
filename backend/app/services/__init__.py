@@ -7,6 +7,7 @@ from app.services.water_sample import WaterSampleService
 from app.services.bankline import BanklineService
 from app.services.species import SpeciesService
 from app.services.weather import WeatherService
+from app.services.weather_makeup import WeatherMakeupService
 from app.services.photo import PhotoService
 from app.services.pollution import PollutionService
 from app.services.device import DeviceService
@@ -27,6 +28,7 @@ SERVICES: dict[str, BaseModuleService] = {
     "bankline": BanklineService(),
     "species": SpeciesService(),
     "weather": WeatherService(),
+    "weather_makeup": WeatherMakeupService(),
     "photo": PhotoService(),
     "pollution": PollutionService(),
     "device": DeviceService(),

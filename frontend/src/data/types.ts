@@ -16,6 +16,8 @@ export type ModuleMeta = {
   fields: string[]
   statuses: string[]
   actions: string[]
+  /** 按当前状态限定可执行动作；未配置时沿用 actions。 */
+  statusActions?: Record<string, string[]>
   actionTargets: Record<string, string>
   hold?: { action: string; source: string; match_field: string; source_status: string; message: string } | null
   metrics: string[]

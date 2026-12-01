@@ -47,16 +47,34 @@ class Store:
 
     @contextmanager
     def edit(self, module):
+        """开启（或加入）一个写事务。
+
+        跨模块数据流会在同一事务里修改两个模块，例如迟到读数落库后立刻结束
+        补测交班。嵌套调用共享同一个连接和事务，只有最外层负责提交。
+        """
+        active = self.active.get()
+        if active is not None:
+            active["records"].setdefault(module, self.read(active["db"], module))
+            active["dirty"].add(module)
+            yield active["db"]
+            return
+
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            records = self.read(db, module)
-            token = self.active.set((db, module, records))
+            transaction = {
+                "db": db,
+                "records": {module: self.read(db, module)},
+                "dirty": {module},
+            }
+            token = self.active.set(transaction)
             try:
                 yield db
-                db.execute(
-                    "UPDATE modules SET records=? WHERE name=?",
-                    (json.dumps(records, ensure_ascii=False), module),
-                )
+                for name in transaction["dirty"]:
+                    db.execute(
+                        "INSERT INTO modules(name, records) VALUES (?,?) "
+                        "ON CONFLICT(name) DO UPDATE SET records=excluded.records",
+                        (name, json.dumps(transaction["records"][name], ensure_ascii=False)),
+                    )
             finally:
                 self.active.reset(token)
 
@@ -64,7 +82,7 @@ class Store:
         """获取当前事务的 db 连接，若无事务则自动创建。"""
         active = self.active.get()
         if active:
-            return active[0]
+            return active["db"]
         return None
 
     @staticmethod
@@ -80,13 +98,29 @@ class Store:
     def rows(self, module):
         active = self.active.get()
         if active:
-            db, current, records = active
-            return records if module == current else self.read(db, module)
+            if module not in active["records"]:
+                active["records"][module] = self.read(active["db"], module)
+            return active["records"][module]
         with closing(self.connect()) as db:
             return self.read(db, module)
 
     def find(self, module, entry_id):
         return next((row for row in self.rows(module) if row["id"] == entry_id), None)
+
+    def save_module(self, module, rows):
+        """在已有事务内写回另一个模块（跨模块数据流用）。"""
+        active = self.active.get()
+        if active is not None:
+            active["records"][module] = rows
+            active["dirty"].add(module)
+            return
+        encoded = json.dumps(rows, ensure_ascii=False)
+        with closing(self.connect()) as conn, conn:
+            conn.execute(
+                "INSERT INTO modules(name, records) VALUES (?,?) "
+                "ON CONFLICT(name) DO UPDATE SET records=excluded.records",
+                (module, encoded),
+            )
 
     # ── Cross-module association methods ──
 
